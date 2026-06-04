@@ -1,13 +1,15 @@
 ---
 name: humanizer
-version: 2.7.0
+version: 2.8.0
 description: |
   Remove signs of AI-generated writing from text. Use when editing or reviewing
   text to make it sound more natural and human-written. Based on Wikipedia's
   comprehensive "Signs of AI writing" guide. Detects and fixes patterns including:
   inflated symbolism, promotional language, superficial -ing analyses, vague
   attributions, em dash overuse, rule of three, AI vocabulary words, passive
-  voice, negative parallelisms, and filler phrases.
+  voice, negative parallelisms, and filler phrases. Can optionally verify the
+  rewrite against a live AI detector (e.g. Scribbr) and iterate until the score
+  is under a target threshold.
 license: MIT
 compatibility: claude-code opencode
 allowed-tools:
@@ -17,6 +19,7 @@ allowed-tools:
   - Grep
   - Glob
   - AskUserQuestion
+  - Bash
 ---
 
 # Humanizer: Remove AI Writing Patterns
@@ -524,8 +527,102 @@ When you see these, lean toward leaving the prose alone — they are evidence of
 2. Write a **draft rewrite**. Check that it reads naturally aloud, varies sentence length, prefers specific details and simple constructions (is/are/has), and keeps the appropriate register.
 3. Ask: **"What makes the below so obviously AI generated?"** Answer briefly with any remaining tells.
 4. Revise into a **final rewrite** that addresses them and contains no em or en dashes (see §14).
+5. **(Optional) Verify against a detector and iterate.** If the user asks you to test against an AI detector or to hit a score threshold (e.g. "get it under 10%"), run the rewrite through the detector, read the score, and keep rewriting the flagged passages until you are under the target. See "Detector Verification" below for the methodology. You are not done until the measured score is under the threshold.
 
-Deliver the draft, the brief "still-AI" bullets, the final rewrite, and (optionally) a short summary of changes.
+Deliver the draft, the brief "still-AI" bullets, the final rewrite, and (optionally) a short summary of changes. When detector testing was requested, also report the score per iteration and confirm the final number is under target.
+
+
+## Detector Verification (Optional)
+
+Use this only when the user asks you to test the rewrite against a live AI detector (Scribbr, GPTZero, QuillBot, etc.) or to drive a score under a threshold. The loop is: **rewrite, measure, target the passages the detector flags, repeat until under the threshold, then re-run to confirm the score is stable.** A single passing run is not enough; detector scores are noisy, so confirm with a few repeats.
+
+### The iterate-until-under-threshold loop
+
+1. Write the cleanest rewrite you can using the patterns above. Save it to a text file.
+2. Run it through the detector and record the AI-generated percentage.
+3. If it is at or above the target, look at **which sentences the detector highlights** (most tools shade flagged text). Those are your targets. Typical survivors: cleanly parallel topic sentences, abstract framing ("There is an X dimension and a Y dimension"), detached summaries ("the effect shows up in the numbers"), and any remaining rule-of-three.
+4. Rewrite the flagged passages harder: break parallelism, add contractions, vary sentence length more sharply, and replace detached framing with concrete, grounded phrasing. Preserve meaning and any citations/figures exactly.
+5. Re-test. Repeat until under the target.
+6. Once under, **re-run 3 to 5 times** to confirm the score is stable and not a one-off.
+
+Report the score history (e.g. "90% → 38% → 0%") and the confirming re-runs.
+
+### Driving a browser detector with Playwright
+
+Most detectors (Scribbr included) have no API, so drive the page with Playwright. Setup that worked on macOS without downloading browsers:
+
+```bash
+mkdir -p /tmp/humanizer-test && cd /tmp/humanizer-test
+npm init -y >/dev/null 2>&1
+npm install playwright@1.60.0 >/dev/null 2>&1   # uses the system Chrome via channel:'chrome'
+```
+
+**Critical gotcha (learned the hard way):** these editors are React apps with a word counter. Setting the field value with `page.fill()` or `keyboard.insertText()` writes text into the DOM but does **not** fire the input events the app's state listens to, so the word counter stays at **0 Words**, the tool submits empty, and you get "Something went wrong, please try again." You must enter the text as **real keystrokes** with `page.keyboard.type(text, { delay: 1 })` (or paste via the clipboard), then **verify the word counter is non-zero** before clicking the detect button. Always confirm the counter before trusting a result.
+
+Other practical notes:
+- The Scribbr detector is a **QuillBot iframe** (`iframe[src*="quillbot.scribbr.com"]`), not the main page. Target the editor and buttons inside that frame with `page.frameLocator(...)`.
+- The editor is a `[contenteditable="true"]`, not a `<textarea>`.
+- Run headed (`headless: false`) if a headless context gets blocked or behaves oddly.
+- Scribbr only scores text of **40+ words**; shorter excerpts will not analyze.
+- Parse the result from the panel: look for "AI-generated" followed by a percentage, and wait until the `--%` placeholders are replaced with real numbers.
+
+### Reference runner script
+
+Save as `detect.mjs` in the test project; call with `node detect.mjs <textfile>`. It types the text, verifies the word count, clicks Detect AI, retries on the error panel, and prints the AI-generated percentage.
+
+```javascript
+import { chromium } from 'playwright';
+import { readFileSync } from 'fs';
+
+const text = readFileSync(process.argv[2], 'utf8').trim();
+const browser = await chromium.launch({ channel: 'chrome', headless: false });
+const ctx = await browser.newContext({ viewport: { width: 1300, height: 1500 } });
+const page = await ctx.newPage();
+await page.goto('https://www.scribbr.com/ai-detector/', { waitUntil: 'networkidle', timeout: 60000 });
+await page.waitForTimeout(5000);
+
+const fl = page.frameLocator('iframe[src*="quillbot.scribbr.com"]');
+const editor = fl.locator('[contenteditable="true"]').first();
+await editor.waitFor({ timeout: 30000 });
+await editor.click();
+await page.keyboard.type(text, { delay: 1 });   // real keystrokes so the word counter registers
+await page.waitForTimeout(2000);
+
+// confirm the counter is non-zero before submitting
+for (let i = 0; i < 10; i++) {
+  const c = await fl.locator('text=/Words/i').first().innerText().catch(() => '');
+  console.log('counter:', c.replace(/\n/g, ' '));
+  if (/[1-9]\d*\s*Words/i.test(c)) break;
+  await page.waitForTimeout(1000);
+}
+
+const parse = (b) => { const m = b.match(/AI-generated[\s\S]{0,60}?(\d{1,3})\s*%/i); return m ? m[1] : null; };
+
+let result = null;
+for (let attempt = 0; attempt < 3 && result === null; attempt++) {
+  for (const txt of ['Detect AI', 'Try again']) {
+    const loc = fl.locator(`button:has-text("${txt}")`);
+    if (await loc.count().catch(() => 0)) { try { await loc.first().click({ timeout: 4000 }); break; } catch {} }
+  }
+  for (let i = 0; i < 25; i++) {
+    await page.waitForTimeout(2000);
+    const body = await fl.locator('body').innerText().catch(() => '');
+    if (/something went wrong/i.test(body)) break;          // retry the outer loop
+    const p = parse(body);
+    if (p !== null && !body.includes('--%')) { result = p; break; }
+  }
+}
+console.log('RESULT_AI_PERCENT:', result);
+await browser.close();
+```
+
+To confirm stability once under target, loop the runner:
+
+```bash
+for i in 1 2 3 4; do echo "=== RUN $i ==="; node detect.mjs final.txt 2>/dev/null | grep -E "counter:|RESULT_AI_PERCENT"; done
+```
+
+Adapt the selectors for other detectors, but keep the two invariants: **enter text as real keystrokes**, and **verify the input registered before reading a score.**
 
 
 ## Full Example

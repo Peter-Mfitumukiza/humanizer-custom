@@ -180,6 +180,7 @@ The skill also includes a final "obviously AI generated" audit pass and a second
 
 ## Version History
 
+- **2.8.0** - Added an optional Detector Verification workflow: drive a live AI detector (Scribbr/QuillBot via Playwright) and iterate the rewrite until the score is under a user-set threshold, then re-run to confirm stability. Documents the React-word-counter gotcha (use real keystrokes, not `fill`/`insertText`) and ships a reference runner script. Added `Bash` to allowed-tools.
 - **2.7.0** - Added pattern #30 (diff-anchored writing); made em/en dashes a hard cut rather than "overuse"; expanded #21 to cover speculative gap-filling ("maintains a low profile"). 30 patterns total.
 - **2.6.0** - Cleanup pass: consolidated the duplicated workflow sections, gated the personality guidance to content where voice is wanted, removed the model-fingerprinting subsection, and condensed the worked example. No change to the 29 patterns.
 - **2.5.1** - Added a passive-voice / subjectless-fragment rule, raising the total to 29 patterns
